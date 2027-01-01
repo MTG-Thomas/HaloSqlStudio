@@ -182,35 +182,27 @@ function buildHaloTools(deps: HaloToolDeps): WebMCPTool[] {
                 if (tab.isExecuting) {
                     return { status: "already_running", tab_id: tab.id };
                 }
-                const onAbort = () => store.cancelQuery(tab.id);
-                options.signal.addEventListener("abort", onAbort, {
-                    once: true,
-                });
-                try {
-                    const outcome = await store.executeQuery(
-                        tab.id,
-                        deps.executeQueryApi
-                    );
-                    if (outcome === EXECUTION_ABORTED) {
-                        return { status: "aborted", tab_id: tab.id };
-                    }
-                    if (!outcome) {
-                        const updated = store.getTabById(tab.id);
-                        return {
-                            status: "failed",
-                            tab_id: tab.id,
-                            error:
-                                updated?.queryError ?? "Failed to execute query",
-                        };
-                    }
-                    return {
-                        status: outcome.hasError ? "failed" : "ok",
-                        tab_id: tab.id,
-                        ...summarizeResult(outcome, maxRows),
-                    };
-                } finally {
-                    options.signal.removeEventListener("abort", onAbort);
+                const outcome = await store.executeQuery(
+                    tab.id,
+                    deps.executeQueryApi,
+                    options.signal
+                );
+                if (outcome === EXECUTION_ABORTED) {
+                    return { status: "aborted", tab_id: tab.id };
                 }
+                if (!outcome) {
+                    const updated = store.getTabById(tab.id);
+                    return {
+                        status: "failed",
+                        tab_id: tab.id,
+                        error: updated?.queryError ?? "Failed to execute query",
+                    };
+                }
+                return {
+                    status: outcome.hasError ? "failed" : "ok",
+                    tab_id: tab.id,
+                    ...summarizeResult(outcome, maxRows),
+                };
             },
         },
         {
