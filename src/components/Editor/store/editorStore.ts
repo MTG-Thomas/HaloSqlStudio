@@ -31,8 +31,8 @@ export const QUERY_CANCELLED_MESSAGE = "Query cancelled";
  */
 export const EXECUTION_ABORTED = Symbol("execution-aborted");
 
-/** One in-flight execution per tab so the Stop button can cancel it. */
-const abortControllers = new Map<string, AbortController>();
+/** Stop follows the tab. Caller signals stay bound to a single execution. */
+const cancelByTab = new Map<string, () => void>();
 
 function newTabId(): string {
     if (
@@ -77,7 +77,8 @@ interface EditorState {
         executeQueryFn: (
             sql: string,
             signal?: AbortSignal
-        ) => Promise<QueryResult>
+        ) => Promise<QueryResult>,
+        callerSignal?: AbortSignal
     ) => Promise<QueryResult | typeof EXECUTION_ABORTED | null>;
     cancelQuery: (tabId: string) => void;
     clearQueryResult: (tabId: string) => void;
@@ -241,103 +242,87 @@ export const useEditorStore = create<EditorState>()(
             },
 
             // Query execution actions
-            executeQuery: async (tabId, executeQueryFn) => {
+            executeQuery: async (tabId, executeQueryFn, callerSignal) => {
+                if (callerSignal?.aborted) return EXECUTION_ABORTED;
                 const tab = get().getTabById(tabId);
                 if (!tab) return null;
 
-                // Cancel any previous in-flight execution for this tab.
-                abortControllers.get(tabId)?.abort();
+                const cancelPrevious = cancelByTab.get(tabId);
                 const controller = new AbortController();
-                abortControllers.set(tabId, controller);
 
-                set((state) => ({
-                    tabs: state.tabs.map((t) =>
-                        t.id === tabId
-                            ? {
-                                  ...t,
-                                  isExecuting: true,
-                                  queryResult: null,
-                                  queryError: null,
-                              }
-                            : t
-                    ),
-                }));
+                function updateQuery(
+                    changes: Pick<
+                        Tab,
+                        "isExecuting" | "queryResult" | "queryError"
+                    >
+                ) {
+                    set((state) => ({
+                        tabs: state.tabs.map((t) =>
+                            t.id === tabId ? { ...t, ...changes } : t
+                        ),
+                    }));
+                }
+
+                // A stopped executor can still resolve or reject. Only the
+                // current run can finish the tab and release its Stop action.
+                function finish(
+                    changes: Pick<Tab, "queryResult" | "queryError">
+                ) {
+                    callerSignal?.removeEventListener("abort", cancel);
+                    if (cancelByTab.get(tabId) !== cancel) return false;
+                    cancelByTab.delete(tabId);
+                    updateQuery({ ...changes, isExecuting: false });
+                    return true;
+                }
+
+                function cancel() {
+                    controller.abort();
+                    finish({ queryError: QUERY_CANCELLED_MESSAGE });
+                }
+
+                cancelByTab.set(tabId, cancel);
+                callerSignal?.addEventListener("abort", cancel, { once: true });
+                updateQuery({
+                    isExecuting: true,
+                    queryResult: null,
+                    queryError: null,
+                });
+
+                // Publish the new run first. Aborting the old one can
+                // synchronously stop or replace this run.
+                cancelPrevious?.();
+                if (controller.signal.aborted) return EXECUTION_ABORTED;
 
                 const startedAt = Date.now();
+                let result: QueryResult;
                 try {
-                    // Replace Halo variables in SQL before execution
-                    const state = get();
                     const processedSql = replaceHaloVariables(
                         tab.sql,
-                        state.variables
+                        get().variables
                     );
-
-                    const result = await executeQueryFn(
+                    result = await executeQueryFn(
                         processedSql,
                         controller.signal
                     );
-                    if (controller.signal.aborted)
-                        return EXECUTION_ABORTED;
-                    const withTime: QueryResult =
-                        result.executionTime == null
-                            ? {
-                                  ...result,
-                                  executionTime: Date.now() - startedAt,
-                              }
-                            : result;
-                    set((state) => ({
-                        tabs: state.tabs.map((t) =>
-                            t.id === tabId
-                                ? {
-                                      ...t,
-                                      queryResult: withTime,
-                                      isExecuting: false,
-                                  }
-                                : t
-                        ),
-                    }));
-                    return withTime;
+                    if (result.executionTime == null) {
+                        result = {
+                            ...result,
+                            executionTime: Date.now() - startedAt,
+                        };
+                    }
                 } catch (error) {
-                    if (controller.signal.aborted)
-                        return EXECUTION_ABORTED;
                     const queryError =
                         error instanceof Error
                             ? error.message
                             : "Failed to execute query";
-                    set((state) => ({
-                        tabs: state.tabs.map((t) =>
-                            t.id === tabId
-                                ? {
-                                      ...t,
-                                      queryError,
-                                      isExecuting: false,
-                                  }
-                                : t
-                        ),
-                    }));
-                    return null;
-                } finally {
-                    if (abortControllers.get(tabId) === controller) {
-                        abortControllers.delete(tabId);
-                    }
+                    return finish({ queryError }) ? null : EXECUTION_ABORTED;
                 }
+                return finish({ queryResult: result })
+                    ? result
+                    : EXECUTION_ABORTED;
             },
 
-            cancelQuery: (tabId) => {
-                abortControllers.get(tabId)?.abort();
-                abortControllers.delete(tabId);
-                set((state) => ({
-                    tabs: state.tabs.map((t) =>
-                        t.id === tabId && t.isExecuting
-                            ? {
-                                  ...t,
-                                  isExecuting: false,
-                                  queryError: QUERY_CANCELLED_MESSAGE,
-                              }
-                            : t
-                    ),
-                }));
-            },
+            cancelQuery: (tabId) => cancelByTab.get(tabId)?.(),
 
             clearQueryResult: (tabId) => {
                 set((state) => ({
